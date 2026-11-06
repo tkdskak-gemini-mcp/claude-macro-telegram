@@ -132,7 +132,7 @@ def xbrl_table(cik):
     return "\n".join(out[:1] + out[-9:] if len(out) > 10 else out)
 
 
-def build_prompt(job, doc_path, table, checks, cuts=()):
+def build_prompt(job, doc_path, table, checks, cuts=(), keeps=()):
     with open(os.path.join(REPO, "prompts", "earnings_score.md"), encoding="utf-8") as f:
         tpl = f.read()
     kind = ("실적 보도자료(8-K). 10-Q는 아직 제출 전" if job["form"] == "8-K"
@@ -141,7 +141,8 @@ def build_prompt(job, doc_path, table, checks, cuts=()):
            "{{KIND}}": kind, "{{FILED}}": job["filed"], "{{URL}}": job["url"], "{{DOC_PATH}}": doc_path,
            "{{XBRL_TABLE}}": table,
            "{{CHECKS}}": "\n".join(f"- {c}" for c in checks) or "- (등록된 체크 항목 없음 — 6대 신호만 채점)",
-           "{{CUTS}}": "\n".join(f"- {c}" for c in cuts) or "- (등록 없음)"}
+           "{{CUTS}}": "\n".join(f"- {c}" for c in cuts) or "- (등록 없음)",
+           "{{KEEPS}}": "\n".join(f"- {c}" for c in keeps) or "- (등록 없음)"}
     for k, v in rep.items():
         tpl = tpl.replace(k, v)
     return tpl
@@ -160,8 +161,47 @@ def run_claude(prompt, workdir):
     return out
 
 
+SECTIONS = (("📏", "keep"), ("🛑", "cut"), ("🔍", "check"), ("🚨", "six"))
+MARKS = ("✅", "❌", "🔴", "🟢", "⚪")
+STOP = ("⚠", "➡", "📌", "📊", "🏗")
+
+
+def parse_items(result):
+    """채점 글에서 항목별 판정을 뽑는다(11/6 온톨로지 「공시 → 체크 항목」). [{sec, text, mark, why}]
+    sec: keep(사전등록 유지 기준) · cut(감축 신호) · check(thesis 체크) · six(6대 신호)"""
+    out, sec = [], None
+    for line in result.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        head = next((k for e, k in SECTIONS if s.startswith(e)), None)
+        if head:
+            sec = head
+            continue
+        if s.startswith(STOP):
+            sec = None
+            continue
+        if sec == "six":
+            m = re.match(r"^([①②③④⑤⑥])\s*(.*)$", s)
+            if not m:
+                continue
+            body = m.group(1) + " " + m.group(2)
+        elif sec and s.startswith("·"):
+            body = s[1:].strip()
+        else:
+            continue
+        body = body.replace("️", "")                 # ⚪️ 같은 이모지 변형 선택자 제거
+        mark = next((mk for mk in MARKS if mk in body), "")
+        text, _, why = body.partition(" — ")
+        text = text.replace(mark, "").strip()
+        why = why.replace(mark, "", 1).strip()
+        out.append({"sec": sec, "text": text[:120], "mark": mark, "why": why[:200]})
+    return out
+
+
 def log_result(job, result):
-    """채점 결과 요약을 score_log.jsonl에 남긴다 — 자비스가 읽어 보유 종목의 매도사유 ① 후보를 알린다(10/30)."""
+    """채점 결과 요약을 score_log.jsonl에 남긴다 — 자비스가 읽어 보유 종목의 매도사유 ① 후보를 알린다(10/30).
+    11/6: 항목별 판정(items)도 남긴다 → 자비스 온톨로지가 「공시 → 체크 항목」으로 묶는다."""
     m6 = re.search(r"6대 신호:\s*점등\s*(\d+)\s*/\s*6", result)
     mc = re.search(r"감축 신호:\s*점등\s*(\d+)\s*/\s*(\d+)", result)
     concl = re.search(r"결론:\s*(.+)", result)
@@ -169,7 +209,8 @@ def log_result(job, result):
            "acc": job["acc"], "owner": job["owner"], "filed": job["filed"], "url": job["url"],
            "lit6": int(m6.group(1)) if m6 else None,
            "cut_lit": int(mc.group(1)) if mc else 0, "cut_total": int(mc.group(2)) if mc else 0,
-           "conclusion": concl.group(1).strip() if concl else "", "excerpt": result[:3000]}
+           "conclusion": concl.group(1).strip() if concl else "", "excerpt": result[:3000],
+           "items": parse_items(result), "by": "자비스 1차 채점"}
     path = os.path.join(os.path.dirname(os.path.abspath(core.STATE_PATH)), "score_log.jsonl")
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -177,7 +218,7 @@ def log_result(job, result):
 
 def score_job(job, dry, prepare_only):
     entry = core.load_thesis().get("tickers", {}).get(job["ticker"], {})
-    checks, cuts = entry.get("checks", []), entry.get("cut", [])
+    checks, cuts, keeps = entry.get("checks", []), entry.get("cut", []), entry.get("keep", [])
     text = filing_documents(job)
     if job["form"] == "6-K" and not EARNINGS_6K.search(text[:20000]):
         return None  # 실적과 무관한 6-K
@@ -186,7 +227,7 @@ def score_job(job, dry, prepare_only):
     with open(doc_path, "w", encoding="utf-8") as f:
         f.write(text)
     table = xbrl_table(job["cik"])
-    prompt = build_prompt(job, "filing.txt", table, checks, cuts)
+    prompt = build_prompt(job, "filing.txt", table, checks, cuts, keeps)
     if prepare_only:
         print(prompt[:3000], f"\n... (원문 {len(text):,}자 → {doc_path})")
         return None
